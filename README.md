@@ -5,7 +5,7 @@
 <h1 align="center">Universal Viewer (Horizon WebAssembly Mod)</h1>
 
 <p align="center">
-  See inside <strong>shulker boxes</strong>, <strong>bundles</strong>, <strong>ender chests</strong>, and <strong>maps</strong> without opening them — running sandboxed as <code>mod.wasm</code> on Horizon (Minecraft Java 26.3, <code>api = "0.2"</code>, version <strong>0.2.2</strong>).<br>
+  See inside <strong>shulker boxes</strong>, <strong>bundles</strong>, <strong>ender chests</strong>, and <strong>maps</strong> without opening them — running sandboxed as <code>mod.wasm</code> on Horizon (Minecraft Java 26.3, <code>api = "0.2"</code>, version <strong>0.2.3</strong>).<br>
   No native binary, native mixins, or native-code trust prompt required on the player's machine.
 </p>
 
@@ -33,9 +33,9 @@
 - **WASM fork and maintainer:** iuaiti
 - **Fork repository:** [iuaiti/Universal-Viewer-WASM](https://github.com/iuaiti/Universal-Viewer-WASM)
 
-This project is a WebAssembly port of the original Universal Viewer for Horizon (updated to **0.2.2**). It adapts the upstream features to Horizon's WASM sandbox and removes native-only dependencies.
+This project is a WebAssembly port of the original Universal Viewer for Horizon (updated to **0.2.3**). It adapts the upstream features to Horizon's WASM sandbox and removes native-only dependencies.
 
-## Features (WASM Edition — v0.2.2)
+## Features (WASM Edition — v0.2.3)
 
 - **Shulker Box & Bundle Contents Grid:** Hold **Shift** (rebindable) while hovering to view the full vanilla-style slot grid tinted to the shulker or bundle's dye colour (16 dye colours + plain). Works on every server, including vanilla servers.
 - **Contents List View:** Hold **Alt** (rebindable) while hovering a shulker box, bundle, or remembered ender chest — including inside locked panels — to show one row per item type with its icon and total count, sorted from highest count, plus total items and used slots.
@@ -70,6 +70,7 @@ Since Horizon WebAssembly mods do not support `[[native.mixin]]`, this mixin has
   - `universal_viewer:map_data`
 - A built-in standard Minecraft map colour palette (`DEFAULT_MAP_BASE_RGB`) is used to render map pictures without a native mixin.
 - The manifest uses `side = "client"`, so Horizon servers without this mod still accept players using it, while singleplayer and Horizon servers with Universal Viewer installed still respond to map requests (rate-limited to 10 replies per second per player on native hosts, and checked against slots the player can see).
+- Map answers are accepted only for up to 16 outstanding client requests, expire after 100 ticks if incomplete, and are cleared when disconnecting from a server or world.
 
 ### Feature availability
 

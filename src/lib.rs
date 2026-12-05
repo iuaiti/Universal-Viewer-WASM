@@ -105,6 +105,11 @@ fn map_info(id: i32) -> Option<(u8, bool)> {
 const PART_LEN: usize = 4096;
 const PARTS: usize = MAP_SIZE * MAP_SIZE / PART_LEN;
 
+/// At most this many maps are asked of the server and not fully answered at once.
+const MAX_OUTSTANDING: usize = 16;
+/// Ticks a map's answer may take; then its request and any slices so far are dropped.
+const ANSWER_TICKS: u64 = 100;
+
 static REQUEST: Mutex<Option<ToServer<MapRequest>>> = Mutex::new(None);
 static REPLY: Mutex<Option<ToClient<MapData>>> = Mutex::new(None);
 
@@ -138,7 +143,12 @@ struct Cache {
     hovered: Option<i32>,
     /// Maps drawn on slot icons since the last tick.
     on_slots: HashSet<i32>,
-    /// Maps still arriving: their colour ids so far and which slices came.
+    /// Maps asked of the server whose answer is not complete yet, and when they were asked.
+    /// Only these are accepted from the server, at most `MAX_OUTSTANDING`, each for
+    /// `ANSWER_TICKS`; cleared when the connection ends.
+    outstanding: HashMap<i32, u64>,
+    /// Maps still arriving: their colour ids so far and which slices came. Only for
+    /// `outstanding` maps, so there are never more than `MAX_OUTSTANDING`.
     partial: HashMap<i32, (Vec<u8>, u8)>,
     /// The `VANILLA` version of each map last copied into the atlas.
     vanilla: HashMap<i32, u64>,
@@ -156,6 +166,53 @@ impl Cache {
     fn ready(&self, id: i32) -> Option<usize> {
         let map = self.maps.get(&id)?;
         (map.shown || map.written <= self.uploaded).then_some(map.cell)
+    }
+
+    /// Records that map `id` is asked of the server at `tick`; false (nothing asked) when
+    /// `MAX_OUTSTANDING` answers are already awaited.
+    fn ask(&mut self, id: i32, tick: u64) -> bool {
+        if !self.outstanding.contains_key(&id) && self.outstanding.len() >= MAX_OUTSTANDING {
+            return false;
+        }
+        self.outstanding.insert(id, tick);
+        true
+    }
+
+    /// Drops the requests older than `ANSWER_TICKS` at `tick`, with their slices so far.
+    fn expire_answers(&mut self, tick: u64) {
+        let partial = &mut self.partial;
+        self.outstanding.retain(|id, at| {
+            let live = tick.saturating_sub(*at) <= ANSWER_TICKS;
+            if !live {
+                partial.remove(id);
+            }
+            live
+        });
+    }
+
+    /// Forgets every request and slice: the connection they belonged to ended.
+    fn end_connection(&mut self) {
+        self.outstanding.clear();
+        self.partial.clear();
+    }
+
+    /// Takes one slice of an answer: kept only for a map this client asked for and still awaits.
+    /// The whole map's colour ids once its last slice came.
+    fn take_slice(&mut self, id: i32, part: usize, slice: &[u8]) -> Option<Vec<u8>> {
+        if !self.outstanding.contains_key(&id) || part >= PARTS || slice.len() != PART_LEN {
+            return None;
+        }
+        let (colors, got) = self
+            .partial
+            .entry(id)
+            .or_insert_with(|| (vec![0; MAP_SIZE * MAP_SIZE], 0));
+        colors[part * PART_LEN..(part + 1) * PART_LEN].copy_from_slice(slice);
+        *got |= 1 << part;
+        if *got as usize != (1 << PARTS) - 1 {
+            return None;
+        }
+        self.outstanding.remove(&id);
+        self.partial.remove(&id).map(|(colors, _)| colors)
     }
 
     /// Writes map `id`'s pixels into its cell, taking the least recently seen cell if it is new.
@@ -1991,6 +2048,15 @@ impl Hooks for UniversalViewer {
         r.item_part(map, MapIcon);
     }
 
+    /// Leaving a server or world: answers still awaited from it are dropped.
+    fn client_player_logging_out(
+        &self,
+        _: &mut dyn ClientHost,
+        _: &mut mod_api::ClientPlayerLoggingOutEvent,
+    ) {
+        with_cache(Cache::end_connection);
+    }
+
     /// Once a tick: ask the server for the maps on screen, and upload the atlas when it changed.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         let tick = with_cache(|cache| {
@@ -2005,6 +2071,7 @@ impl Hooks for UniversalViewer {
         scan_step(&*host, tick);
         remember_ender(&*host, tick);
         let asks = with_cache(|cache| {
+            cache.expire_answers(tick);
             let hovered = cache.hovered.take();
             let on_slots = std::mem::take(&mut cache.on_slots);
             let mut asks = Vec::new();
@@ -2040,7 +2107,7 @@ impl Hooks for UniversalViewer {
                     .requested
                     .get(&id)
                     .is_none_or(|at| tick.saturating_sub(*at) > wait);
-                if due {
+                if due && cache.ask(id, tick) {
                     cache.requested.insert(id, tick);
                     asks.push(id);
                 }
@@ -2828,22 +2895,100 @@ fn on_map_data(data: MapData, _: &mut dyn IPayloadContext) -> Result<(), String>
         return Ok(());
     }
     let part = part as usize;
-    vanilla_map_info(id, data.scale.0.clamp(0, 4) as i8, data.locked);
-    with_cache(|cache| {
-        let (colors, got) = cache
-            .partial
-            .entry(id)
-            .or_insert_with(|| (vec![0; MAP_SIZE * MAP_SIZE], 0));
-        colors[part * PART_LEN..(part + 1) * PART_LEN].copy_from_slice(&data.colors);
-        *got |= 1 << part;
-        if *got as usize != (1 << PARTS) - 1 {
-            return;
+    let asked = with_cache(|cache| {
+        if !cache.outstanding.contains_key(&id) {
+            // Unasked or expired: ignored, so a server cannot make the client keep anything.
+            return false;
         }
-        let Some((colors, _)) = cache.partial.remove(&id) else {
-            return;
-        };
-        // Without the palette yet the picture is dropped; it is asked for again later.
-        cache.store(id, &colors);
+        if let Some(colors) = cache.take_slice(id, part, &data.colors) {
+            // Without the palette yet the picture is dropped; it is asked for again later.
+            cache.store(id, &colors);
+        }
+        true
     });
+    if asked {
+        vanilla_map_info(id, data.scale.0.clamp(0, 4) as i8, data.locked);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slice(fill: u8) -> Vec<u8> {
+        vec![fill; PART_LEN]
+    }
+
+    #[test]
+    fn an_unasked_map_keeps_nothing() {
+        let mut cache = Cache::default();
+        assert_eq!(cache.take_slice(7, 0, &slice(1)), None);
+        assert!(cache.partial.is_empty());
+        assert!(cache.outstanding.is_empty());
+    }
+
+    #[test]
+    fn an_asked_map_completes_and_is_no_longer_awaited() {
+        let mut cache = Cache::default();
+        assert!(cache.ask(7, 0));
+        for part in 0..PARTS - 1 {
+            assert_eq!(cache.take_slice(7, part, &slice(part as u8)), None);
+        }
+        let colors = cache.take_slice(7, PARTS - 1, &slice(9)).expect("complete");
+        assert_eq!(colors.len(), MAP_SIZE * MAP_SIZE);
+        assert_eq!(colors[0], 0);
+        assert_eq!(colors[MAP_SIZE * MAP_SIZE - 1], 9);
+        assert!(cache.partial.is_empty());
+        assert!(cache.outstanding.is_empty());
+        // A repeated answer after completion is unasked again.
+        assert_eq!(cache.take_slice(7, 0, &slice(1)), None);
+        assert!(cache.partial.is_empty());
+    }
+
+    #[test]
+    fn bad_slices_keep_nothing() {
+        let mut cache = Cache::default();
+        assert!(cache.ask(7, 0));
+        assert_eq!(cache.take_slice(7, PARTS, &slice(1)), None);
+        assert_eq!(cache.take_slice(7, 0, &[1; 10]), None);
+        assert!(cache.partial.is_empty());
+    }
+
+    #[test]
+    fn requests_are_capped() {
+        let mut cache = Cache::default();
+        for id in 0..MAX_OUTSTANDING as i32 {
+            assert!(cache.ask(id, 0));
+        }
+        assert!(!cache.ask(1000, 0));
+        // Asking again for one already awaited only refreshes it.
+        assert!(cache.ask(3, 5));
+        assert_eq!(cache.outstanding.len(), MAX_OUTSTANDING);
+    }
+
+    #[test]
+    fn incomplete_answers_expire() {
+        let mut cache = Cache::default();
+        assert!(cache.ask(7, 0));
+        assert_eq!(cache.take_slice(7, 0, &slice(1)), None);
+        assert_eq!(cache.partial.len(), 1);
+        cache.expire_answers(ANSWER_TICKS);
+        assert_eq!(cache.partial.len(), 1);
+        cache.expire_answers(ANSWER_TICKS + 1);
+        assert!(cache.partial.is_empty());
+        assert!(cache.outstanding.is_empty());
+        assert_eq!(cache.take_slice(7, 1, &slice(1)), None);
+        assert!(cache.partial.is_empty());
+    }
+
+    #[test]
+    fn ending_the_connection_forgets_everything() {
+        let mut cache = Cache::default();
+        assert!(cache.ask(7, 0));
+        assert_eq!(cache.take_slice(7, 0, &slice(1)), None);
+        cache.end_connection();
+        assert!(cache.partial.is_empty());
+        assert!(cache.outstanding.is_empty());
+    }
 }
