@@ -11,7 +11,7 @@ on:
         description: "Horizon source repository (owner/repo)"
         required: false
         type: string
-        default: "rdbtCVS/horizon"
+        default: "horizon-rust/horizon"
       horizon_ref:
         description: "Horizon commit SHA or branch to build against"
         required: false
@@ -22,7 +22,7 @@ permissions:
   contents: write
 
 env:
-  HORIZON_REPO: ${{ inputs.horizon_repo || 'rdbtCVS/horizon' }}
+  HORIZON_REPO: ${{ inputs.horizon_repo || 'horizon-rust/horizon' }}
   HORIZON_REF: ${{ inputs.horizon_ref || 'f1bb66f353cf67f2aa4665293fc75c8d91186fc7' }}
 
 jobs:
