@@ -1,3 +1,5 @@
+> [!WARNING]
+> **The original version now supports this functionality, so the repository will be archived Original project: [Aiken1609/uni-viewer](https://github.com/Aiken1609/uni-viewer)**
 <p align="center">
   <img src="icon.png" alt="Universal Viewer" width="200">
 </p>
